@@ -1,3 +1,5 @@
 # Claude Code writes its synced Anthropic skills here; not ours to track
 claude/.claude/skills/synced/
 __pycache__/
+# Claude Code moves deleted skills here
+claude/.claude/skills/.trash/
