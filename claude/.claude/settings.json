@@ -11,5 +11,38 @@
   "theme": "dark",
   "agentPushNotifEnabled": true,
   "voiceEnabled": true,
-  "remoteControlAtStartup": true
+  "remoteControlAtStartup": true,
+  "permissions": {
+    "defaultMode": "auto",
+    "allow": [
+      "Read(~/.laptop-control/tasks/**)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"$HOME/.laptop-control/bin/lc-hook.sh\" ] && exec \"$HOME/.laptop-control/bin/lc-hook.sh\"; cat >/dev/null; exit 0",
+            "async": true,
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"$HOME/.laptop-control/bin/lc-hook.sh\" ] && exec \"$HOME/.laptop-control/bin/lc-hook.sh\"; cat >/dev/null; exit 0",
+            "async": true,
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
 }
