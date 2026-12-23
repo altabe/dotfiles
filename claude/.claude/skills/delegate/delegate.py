@@ -3,18 +3,21 @@
 logged in ~/personal/delegates.csv.
 
   delegate.py start --name NAME --prompt-file FILE [--cwd DIR] [--replaces OLD]
-  delegate.py update [--name NAME] --status STATUS [--notes TEXT]   (no --name: this session)
+  delegate.py update [--name NAME] --status STATUS [--notes TEXT]   (no --name: this session;
+                                  a delegate marking itself done reports to its delegator)
   delegate.py list [--all]        open delegates, with idle time and context size
   delegate.py tree [--all]        same, as a tree under the delegating sessions
   delegate.py open NAME           print the command that opens its window
   delegate.py find WORDS...       existing delegates (any status) about these words
   delegate.py reopen NAME [--fresh] [--message TEXT]   (running: just hands it the message)
   delegate.py close NAME [--park] [--notes TEXT]
-  delegate.py send (NAME... | --all | --children-of NAME) --message TEXT
+  delegate.py send (NAME... | --all | --children-of NAME) --message TEXT   (NAME may be any running session's full id)
   delegate.py sweep [--dry-run]   weekly: close done delegates, warn about long-idle ones
   delegate.py doctor              CSV vs reality
   delegate.py tick                run by keepalive: deliver queued messages, finish closes,
                                   sweep when a week has passed
+  delegate.py finish-close ID     internal, spawned detached by close: polls every few seconds
+                                  and types /exit once the delegate is ready (tick is the fallback)
   delegate.py keepalive-targets   lines "<tmux-session> <window> <cwd> <id>" to keep alive
 
 Each delegate's window lives in the tmux session "d-<parent>", where <parent> is the
@@ -41,7 +44,8 @@ STATE_ROOT = f"{HOME}/personal/delegates"
 RUN_DIR = os.environ.get("DELEGATE_RUN_DIR", f"{HOME}/.local/state/delegate")
 SESSIONS_DIR = f"{HOME}/.claude/sessions"
 PROJECTS_DIR = f"{HOME}/.claude/projects"
-FIELDS = ["datetime", "session", "id", "status", "prompt", "notes", "cwd", "parent_id", "parent"]
+FIELDS = ["datetime", "session", "id", "status", "prompt", "notes", "cwd", "parent_id", "parent", "skip_perms"]
+SKIP_FLAG = "--dangerously-skip-permissions"
 STATUSES = ("in-progress", "waiting", "blocked", "done", "parked")
 KEPT = ("in-progress", "waiting", "blocked")     # keepalive resumes these
 PREFIX = "[delegate]"                             # marks automated messages; not activity
@@ -51,8 +55,8 @@ DONE_GRACE_H = 48                                 # done delegates close after t
 WARN_DAYS = 30                                    # unfinished delegates idle this long: warn
 SWEEP_EVERY_D = 7
 WRAPUP_TIMEOUT_MIN = 30
-WRAPUP = (f"{PREFIX} You're being closed ({{why}}). Close the Chrome tabs you opened, "
-          "except any Tomer asked to keep, and make STATE.md current, including what "
+WRAPUP = (f"{PREFIX} You're being closed ({{why}}). Close the Chrome tabs you opened "
+          "(Playwright browser_tabs close), except any Tomer asked to keep, and make STATE.md current, including what "
           "you're waiting on. Then reply only: ready to close")
 
 
@@ -171,9 +175,12 @@ def pane_ready(pane):
     return not any(SPINNER.search(l) for l in plain)
 
 
+READY_STATUSES = ("idle", "shell")   # "shell": idle at the prompt with a background shell running
+
+
 def session_ready(info):
     pane = pane_of(info)
-    return bool(pane) and info.get("status", "idle") == "idle" and pane_ready(pane)
+    return bool(pane) and info.get("status", "idle") in READY_STATUSES and pane_ready(pane)
 
 
 def type_into(pane, text):
@@ -276,47 +283,119 @@ def flush_outbox(live):
     save("outbox", keep)
 
 
+@contextlib.contextmanager
+def closing_store():
+    """Load, modify and save the "closing" store under a lock, so the keepalive tick
+    and a finish-close poller never act on the same entry twice."""
+    os.makedirs(RUN_DIR, exist_ok=True)
+    with open(f"{RUN_DIR}/closing.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        closing = load("closing", {})
+        yield closing
+        save("closing", closing)
+
+
+def last_reply_since(sid, since):
+    """Text of the last assistant message written after `since` (epoch seconds)."""
+    f = transcript(sid)
+    last = ""
+    for line in open(f, errors="ignore") if f else ():
+        if '"assistant"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+            ts = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+        if d.get("type") == "assistant" and ts >= since:
+            last = _text(d.get("message", {}).get("content")).strip() or last
+    return last
+
+
+def step_close(closing, sid, info):
+    """Advance one pending close (the caller holds closing_store). Returns what happened:
+    'gone' (no entry), 'closed', 'wrap-up sent' or 'waiting'."""
+    c = closing.get(sid)
+    if not c:
+        return "gone"
+    if not info:
+        set_status(sid, c["final"], c["notes"])
+        del closing[sid]
+        return "closed"
+    if not session_ready(info):
+        return "waiting"
+    if not c["sent"]:
+        type_into(pane_of(info), WRAPUP.format(why=c["why"]))
+        c["sent"] = time.time()
+        return "wrap-up sent"
+    if ("ready to close" in last_reply_since(sid, c["sent"]).lower()
+            or time.time() - c["sent"] > WRAPUP_TIMEOUT_MIN * 60):
+        set_status(sid, c["final"], c["notes"])    # before /exit, so keepalive won't revive it
+        type_into(pane_of(info), "/exit")
+        del closing[sid]
+        return "closed"
+    return "waiting"
+
+
+def spawn_finisher(sid):
+    """Detached `delegate.py finish-close <sid>`; outlives the caller."""
+    os.makedirs(RUN_DIR, exist_ok=True)
+    with open(f"{RUN_DIR}/finish-close.log", "a") as err:
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "finish-close", sid],
+                         stdin=subprocess.DEVNULL, stdout=err, stderr=err, start_new_session=True)
+
+
 def begin_close(row, final, notes, why, live):
-    closing = load("closing", {})
     info = live.get(row["id"])
     if not info:                               # not running: nothing to wrap up
         set_status(row["id"], final, notes)
         return "closed (was not running)"
-    sent = None
-    if session_ready(info):
-        type_into(pane_of(info), WRAPUP.format(why=why))
-        sent = time.time()
-    closing[row["id"]] = {"name": row["session"], "final": final, "notes": notes, "why": why, "sent": sent}
-    save("closing", closing)
-    return "wrap-up sent" if sent else "wrap-up queued (pane busy)"
+    with closing_store() as closing:
+        sent = None
+        if session_ready(info):
+            type_into(pane_of(info), WRAPUP.format(why=why))
+            sent = time.time()
+        closing[row["id"]] = {"name": row["session"], "final": final, "notes": notes, "why": why, "sent": sent}
+    spawn_finisher(row["id"])
+    return ("wrap-up sent" if sent else "wrap-up queued (pane busy)") + "; window closes once it's ready"
 
 
 def finish_closes(live):
-    closing = load("closing", {})
-    for sid, c in list(closing.items()):
-        info = live.get(sid)
-        if not info:
-            set_status(sid, c["final"], c["notes"])
-            del closing[sid]
-            continue
-        if not session_ready(info):
-            continue
-        if not c["sent"]:
-            type_into(pane_of(info), WRAPUP.format(why=c["why"]))
-            c["sent"] = time.time()
-            continue
-        _, last, _ = activity(sid)
-        if "ready to close" in last.lower() or time.time() - c["sent"] > WRAPUP_TIMEOUT_MIN * 60:
-            set_status(sid, c["final"], c["notes"])    # before /exit, so keepalive won't revive it
-            type_into(pane_of(info), "/exit")
-            del closing[sid]
-    save("closing", closing)
+    with closing_store() as closing:
+        for sid in list(closing):
+            step_close(closing, sid, live.get(sid))
+
+
+FINISH_POLL_S = 2.5
+
+
+def finish_close(a):
+    """Poll one pending close every few seconds until it's done, gone or timed out
+    (the keepalive tick stays the fallback)."""
+    os.makedirs(RUN_DIR, exist_ok=True)
+    with open(f"{RUN_DIR}/finish-{a.id}.lock", "w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return                              # another poller has this one
+        deadline = time.time() + WRAPUP_TIMEOUT_MIN * 60 + 120
+        while time.time() < deadline:
+            with closing_store() as closing:
+                state = step_close(closing, a.id, live_sessions().get(a.id))
+            if state in ("gone", "closed"):
+                return
+            time.sleep(FINISH_POLL_S)
 
 
 # ---------- commands ----------
 
-def launch(name, sid, cwd, group, claude_args):
-    cmd = " ".join(shlex.quote(a) for a in ["claude", "-n", name, *claude_args])
+def skips(row):
+    """Delegates run with --dangerously-skip-permissions unless started with --no-skip."""
+    return row.get("skip_perms") != "no"
+
+
+def launch(name, sid, cwd, group, claude_args, skip=True):
+    cmd = " ".join(shlex.quote(a) for a in ["claude", "-n", name, *([SKIP_FLAG] if skip else []), *claude_args])
     cmd = f"zsh -ic {shlex.quote(cmd)}"      # .zshrc: usual PATH and claude alias
     cwd = os.path.expanduser(cwd)
     if tmux("has-session", "-t", f"={group}").returncode == 0:
@@ -332,8 +411,14 @@ def open_command(row):
     return f"tmux switch-client -t '{t}' 2>/dev/null || tmux attach -t '{t}'"
 
 
+WAIT_NOTE = ("Don't act on this yet. Read it, then wait: reply with one short line saying you're "
+             "ready, and start only when Tomer sends further instructions.")
+
+
 def start(a):
     prompt = open(a.prompt_file).read().strip()
+    if a.wait:
+        prompt += "\n\n" + WAIT_NOTE
     with locked():
         rows = read_rows()
         old = find(rows, a.replaces) if a.replaces else None
@@ -344,9 +429,11 @@ def start(a):
         if any(r["session"] == a.name and r["status"] in KEPT for r in rows):
             sys.exit(f"an open delegate is already named {a.name!r}")
         row = {"datetime": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "session": a.name,
-               "id": str(uuid.uuid4()), "status": "in-progress", "prompt": prompt, "notes": "",
-               "cwd": a.cwd, "parent_id": parent_id, "parent": session_name(parent_id, rows)}
-        launch(a.name, row["id"], a.cwd, group_of(row), ["--session-id", row["id"], prompt])
+               "id": str(uuid.uuid4()), "status": "waiting" if a.wait else "in-progress", "prompt": prompt,
+               "notes": "waiting for instructions" if a.wait else "",
+               "cwd": a.cwd, "parent_id": parent_id, "parent": session_name(parent_id, rows),
+               "skip_perms": "no" if a.no_skip else "yes"}
+        launch(a.name, row["id"], a.cwd, group_of(row), ["--session-id", row["id"], prompt], skips(row))
         rows.append(row)
         write_rows(rows)
     print(f"id: {row['id']}\nwindow: {group_of(row)}:{a.name}\nopen: {open_command(row)}")
@@ -355,12 +442,45 @@ def start(a):
                                                       f"handed off to {a.name}", live_sessions()))
 
 
+def nearest_running(sid, by_id, live):
+    """sid itself if running, else its nearest running ancestor (None if none)."""
+    seen = set()
+    while sid and sid not in live and sid not in seen:
+        seen.add(sid)
+        sid = by_id.get(sid, {}).get("parent_id")
+    return sid if sid in live else None
+
+
+DONE_REPORT = (f"{PREFIX} Delegate {{name}} finished. Its report: \"{{notes}}\". "
+               "Relay this report to Tomer, then ask him (AskUserQuestion) whether to close "
+               "its window now (delegate.py close {name}) or keep it open for follow-up "
+               "questions. Don't close it without his yes.")
+
+
+def report_done(r):
+    """Tell the delegating session (or its nearest running ancestor) that r finished."""
+    rows = read_rows()
+    by_id = {x["id"]: x for x in rows}
+    live = live_sessions()
+    text = DONE_REPORT.format(name=r["session"], notes=" ".join((r["notes"] or "(no notes)").split()))
+    target = nearest_running(r["parent_id"], by_id, live)
+    if target:
+        return f"reported to {session_name(target, rows)}: " + deliver(target, text, live)
+    os.makedirs(STATE_ROOT, exist_ok=True)
+    with open(f"{STATE_ROOT}/sweep-report.md", "a") as f:
+        f.write(f"- {datetime.date.today()}: {text}\n")
+    return f"no running delegator; report appended to {STATE_ROOT}/sweep-report.md"
+
+
 def update(a):
     key = a.name or os.environ.get("CLAUDE_CODE_SESSION_ID")
     if not key:
         sys.exit("--name is required outside a Claude session")
+    before = find(read_rows(), key)
     r = set_status(key, a.status, a.notes)
     print(f"{r['session']} ({r['id']}): {r['status']}")
+    if a.status == "done" and before and before["status"] != "done" and not a.name:
+        print(report_done(r))       # self-reported finish: tell the delegator
 
 
 def rows_view(show_all):
@@ -436,12 +556,12 @@ def reopen(a):
                             + (f"\n\nNew request from Tomer: {msg}" if msg else "")
                             + "\nnotify me when the task is done")
             r["status"] = "in-progress"
-            launch(r["session"], r["id"], r["cwd"], group_of(r), ["--session-id", r["id"], fresh_prompt])
+            launch(r["session"], r["id"], r["cwd"], group_of(r), ["--session-id", r["id"], fresh_prompt], skips(r))
             write_rows(rows)
         else:
             fresh_prompt = None
             r["status"] = "in-progress"
-            launch(r["session"], r["id"], r["cwd"], group_of(r), ["--resume", r["id"]])
+            launch(r["session"], r["id"], r["cwd"], group_of(r), ["--resume", r["id"]], skips(r))
             write_rows(rows)
     print(f"{r['session']}: in-progress\nopen: {open_command(r)}")
     if msg and not fresh_prompt:
@@ -517,7 +637,11 @@ def send(a):
         pid = p["id"] if p else None
         targets = [r for r in rows if r["status"] in KEPT and (r["parent_id"] == pid or r["parent"] == a.children_of)]
     else:
-        targets = [find(rows, n) or sys.exit(f"no delegate {n!r}") for n in a.names]
+        live = live_sessions()
+        # A full session id of any running Claude session works too (rc-watchdog.sh
+        # messages non-delegate sessions it restarted).
+        targets = [find(rows, n) or ({"session": n, "id": n} if n in live else None)
+                   or sys.exit(f"no delegate {n!r}") for n in a.names]
     text = f"{PREFIX} " + " ".join(a.message.split())   # one line: a newline would submit early
     live = live_sessions()
     for r in targets:
@@ -555,9 +679,7 @@ def sweep(a):
             text += (f" These delegates of yours have had no message from Tomer in {WARN_DAYS}+ days: "
                      f"{'; '.join(items)}. Ask Tomer whether to keep each one, park it "
                      "(delegate.py close <name> --park) or mark it done (delegate.py close <name>).")
-        target = pid                             # nearest running ancestor
-        while target and target not in live:
-            target = by_id.get(target, {}).get("parent_id")
+        target = nearest_running(pid, by_id, live)
         print(f"report to {session_name(pid, rows)}: {text}")
         if a.dry_run:
             continue
@@ -602,7 +724,7 @@ def tick(_):
 def keepalive_targets(_):
     for r in read_rows():
         if r["status"] in KEPT and re.fullmatch(r"[0-9a-f-]{36}", r["id"]):
-            print(group_of(r), tmux_name(r["session"]), r["cwd"], r["id"])
+            print(group_of(r), tmux_name(r["session"]), r["cwd"], r["id"], SKIP_FLAG if skips(r) else "")
 
 
 def main():
@@ -614,6 +736,8 @@ def main():
     s.add_argument("--cwd", default="~/personal")
     s.add_argument("--parent-id", help="default: this Claude session")
     s.add_argument("--replaces", help="close this delegate as handed off")
+    s.add_argument("--wait", action="store_true", help="session waits for further instructions before acting")
+    s.add_argument("--no-skip", action="store_true", help=f"don't start it with {SKIP_FLAG} (the default)")
     s.set_defaults(fn=start)
     s = sub.add_parser("update")
     s.add_argument("--name", help="session name or id; default: this session")
@@ -650,6 +774,9 @@ def main():
     s = sub.add_parser("sweep")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=sweep)
+    s = sub.add_parser("finish-close", help="internal: poll one pending close (spawned by close)")
+    s.add_argument("id")
+    s.set_defaults(fn=finish_close)
     for n, fn in (("doctor", doctor), ("tick", tick), ("keepalive-targets", keepalive_targets)):
         sub.add_parser(n).set_defaults(fn=fn)
     a = p.parse_args()

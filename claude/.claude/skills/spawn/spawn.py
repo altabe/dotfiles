@@ -22,14 +22,20 @@ def main():
     p.add_argument("--name", required=True)
     p.add_argument("--prompt-file", required=True)
     p.add_argument("--cwd", default=os.getcwd())
+    p.add_argument("--no-skip", action="store_true", help="don't start it with --dangerously-skip-permissions (the default)")
+    p.add_argument("--wait", action="store_true", help="session waits for further instructions before acting")
     args = p.parse_args()
 
     with open(args.prompt_file) as f:
         prompt = f.read().strip()
+    if args.wait:
+        prompt += ("\n\nDon't act on this yet. Read it, then wait: reply with one short line saying "
+                   "you're ready, and start only when the user sends further instructions.")
     if args.name in tmux("list-windows", "-t", f"={TMUX_SESSION}", "-F", "#{window_name}").stdout.split():
         sys.exit(f"a window named {args.name!r} already exists in tmux session {TMUX_SESSION!r}")
     sid = str(uuid.uuid4())
-    cmd = " ".join(shlex.quote(a) for a in ["claude", "-n", args.name, "--session-id", sid, prompt])
+    cmd = " ".join(shlex.quote(a) for a in ["claude", "-n", args.name, *([] if args.no_skip else ["--dangerously-skip-permissions"]),
+                                             "--session-id", sid, prompt])
     # zsh -i loads .zshrc, so claude gets the usual PATH and alias.
     cmd = f"zsh -ic {shlex.quote(cmd)}"
     cwd = os.path.expanduser(args.cwd)

@@ -4,9 +4,11 @@
 # Run by launchd at login and every 10 minutes
 # (~/Library/LaunchAgents/com.personal.claude-keepalive.plist). For each kept
 # session it makes sure Claude is running, resuming the conversation by ID in
-# its tmux session and window if not. A Claude process that has no Remote
-# Control session gets /remote-control typed into it. Disconnects inside a
-# running session are left to rc-watchdog.sh, which tmux starts from .tmux.conf.
+# its tmux session and window if not. Lost Remote Control inside a running
+# session is left to rc-watchdog.sh (started from .tmux.conf), which restarts
+# the session with --resume; while it does, a marker in
+# ~/.local/state/claude-keepalive/restarting/ tells this script to keep out.
+# Shared helpers (is_claude, pane_idle, the marker) live in claude-lib.sh.
 #
 # A session whose Claude process is alive counts as running wherever its window
 # is, so windows can be moved between tmux sessions without being duplicated.
@@ -36,14 +38,15 @@ log() {
 run() { [ "$DRY_RUN" = 1 ] || "$@"; }
 
 # zsh -i loads .zshrc, so claude gets the usual PATH and alias (auto mode).
-claude_cmd() { printf "zsh -ic 'claude --resume %s -n %s'" "$1" "$2"; }
+# $3: extra flags (delegates: --dangerously-skip-permissions unless started with --no-skip).
+claude_cmd() { printf "zsh -ic 'claude --resume %s -n %s%s'" "$1" "$2" "${3:+ $3}"; }
 
 targets() {
   [ -f "$MANIFEST" ] && grep -v '^\s*#' "$MANIFEST" | grep -v '^\s*$'
   [ -f "$DELEGATE_PY" ] && python3 -I "$DELEGATE_PY" keepalive-targets
 }
 
-is_claude() { case $1 in claude | [0-9]*.[0-9]*.[0-9]*) return 0 ;; esac; return 1; }
+. "$HOME/.config/tmux/claude-lib.sh"   # is_claude, pane_idle, restart_in_progress
 
 # For the live Claude process of a session id, prints "<bridge> <pane>":
 # its Remote Control session (bridgeSessionId, or "none") and its tmux pane
@@ -65,24 +68,14 @@ for f in glob.glob(os.path.join(sys.argv[1], "*.json")):
 PY
 }
 
-# Same rule as rc-watchdog.sh: a prompt is visible, its input is empty once
-# dimmed ghost text is removed, and no spinner line is running above it.
-pane_idle() {
-  local screen prompt
-  screen=$(tmux capture-pane -p -e -t "$1" 2>/dev/null) || return 1
-  prompt=$(printf '%s\n' "$screen" | grep '❯' | tail -1)
-  [ -n "$prompt" ] || return 1
-  prompt=$(printf '%s' "$prompt" \
-    | sed -E $'s/\e\\[2m[^\e]*//g; s/\e\\[[0-9;]*m//g; s/^.*❯//; s/[[:space:]\xc2\xa0]//g')
-  [ -z "$prompt" ] || return 1
-  ! printf '%s\n' "$screen" | sed -E $'s/\e\\[[0-9;]*m//g' | tail -15 \
-    | grep -qE '… \(([0-9]+[hms] ?)+'
-}
-
 # Claude is running in <pane>; turn Remote Control on if it has none.
 ensure_rc() {
   local target=$1 bridge=$2 pane=$3
   [ "$bridge" = none ] || return
+  # Disabled 2026-11-24: typing /remote-control left sessions stuck on its dialog.
+  # Remote Control starts on its own (remoteControlAtStartup); only log it now.
+  log "$target: no Remote Control session (not sending /remote-control)"
+  return
   if pane_idle "$pane"; then
     log "$target: no Remote Control session, sending /remote-control"
     run tmux send-keys -t "$pane" -l '/remote-control'
@@ -97,9 +90,13 @@ ensure_rc() {
 }
 
 ensure() {
-  local sess=$1 win=$2 cwd=${3/#\~/$HOME} id=$4 target="$1:$2" cmd info bridge pane
-  cmd=$(claude_cmd "$id" "$win")
+  local sess=$1 win=$2 cwd=${3/#\~/$HOME} id=$4 flags=$5 target="$1:$2" cmd info bridge pane
+  cmd=$(claude_cmd "$id" "$win" "$flags")
 
+  if restart_in_progress "$id"; then
+    log "$target: rc-watchdog is restarting $id, leaving it"
+    return
+  fi
   info=$(live_info "$id")
   if [ -n "$info" ]; then
     read -r bridge pane <<< "$info"
@@ -122,15 +119,15 @@ ensure() {
   # The window exists. If Claude exited back to a shell, start it again there.
   if ! is_claude "$(tmux display-message -p -t "=$sess:$win" '#{pane_current_command}')"; then
     log "$target: claude not running in pane, resuming $id"
-    run tmux send-keys -t "=$sess:$win" -l "claude --resume $id -n $win"
+    run tmux send-keys -t "=$sess:$win" -l "claude --resume $id -n $win${flags:+ $flags}"
     run tmux send-keys -t "=$sess:$win" Enter
     return
   fi
   log "$target: claude running in window but session $id not found in $SESSIONS_DIR"
 }
 
-targets | while read -r sess win cwd id; do
-  [ -n "$id" ] && ensure "$sess" "$win" "$cwd" "$id"
+targets | while read -r sess win cwd id flags; do
+  [ -n "$id" ] && ensure "$sess" "$win" "$cwd" "$id" "$flags"
 done
 
 # Queued messages to delegates, pending closes and the weekly sweep.
@@ -139,6 +136,37 @@ if [ -f "$DELEGATE_PY" ]; then
     echo "would run: delegate.py tick"
   else
     python3 -I "$DELEGATE_PY" tick 2>&1 | while read -r line; do log "delegate: $line"; done
+  fi
+fi
+
+# Claude login expiry warning (Tomer, 2026-12-01: an expired login must never
+# happen again). The login lasts ~30 days and can't be renewed unattended (the
+# authorize page shows a CAPTCHA), so from LOGIN_WARN_DAYS before expiry, once a
+# day, show a macOS notification and ask the main session to alert Tomer.
+LOGIN_WARN_DAYS=5
+: "${USER:=$(id -un)}"; export USER LOGNAME="${LOGNAME:-$USER}"  # claude reads the keychain login only with these set
+LOGIN_STAMP="$HOME/.local/state/claude-keepalive/login-warned"
+login_days=$(claude auth status 2>/dev/null | python3 -I -c '
+import json, sys, datetime
+e = json.load(sys.stdin).get("loginExpiresAt")
+if e:
+    t = datetime.datetime.fromisoformat(e.replace("Z", "+00:00"))
+    print(int((t - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 86400))
+' 2>/dev/null)
+if [ -n "$login_days" ] && [ "$login_days" -le "$LOGIN_WARN_DAYS" ] && [ "$(cat "$LOGIN_STAMP" 2>/dev/null)" != "$(date +%F)" ]; then
+  msg="Claude Code login expires in $login_days day(s). Run /login in any session on the Mac (one click in Chrome) before it does, or every session stops."
+  main_pane=$(tmux display-message -p -t '=dotfiles:main' '#{pane_id}' 2>/dev/null)
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would warn: $msg"
+  elif [ -n "$main_pane" ] && pane_idle "$main_pane"; then
+    osascript -e "display notification \"$msg\" with title \"Claude login\" sound name \"Glass\"" 2>/dev/null
+    tmux send-keys -t "$main_pane" -l "[keepalive] $msg Alert Tomer on his phone (push notification) and in chat."
+    sleep 0.5
+    tmux send-keys -t "$main_pane" Enter
+    date +%F > "$LOGIN_STAMP"
+    log "login expires in $login_days day(s): warned"
+  else
+    log "login expires in $login_days day(s): main busy, warning next run"
   fi
 fi
 

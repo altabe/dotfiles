@@ -39,7 +39,7 @@ sessions vanish when their last window exits. `delegate.py tree` shows it.
 | `in-progress` | working, or an active back-and-forth | yes |
 | `waiting` | its turn ended on a question for the user (question in notes) | yes |
 | `blocked` | waiting on someone else (reason in notes) | yes |
-| `done` | finished; closed by the weekly sweep 48 h after the user's last message | no |
+| `done` | finished; reported to the delegator, which asks the user before closing it (else the weekly sweep closes it 48 h after the user's last message) | no |
 | `parked` | not finished, closed for now; reopen any time | no |
 
 Delegates set their own status (see the prompt rules below). The delegator
@@ -47,8 +47,9 @@ also sets it when the user reports one.
 
 `~/.config/tmux/claude-keepalive.sh` (launchd, every 10 min) resumes kept
 delegates whose Claude process is gone, delivers queued messages, finishes
-closes, and runs the weekly sweep. The sweep closes `done` delegates and never
-closes unfinished ones; for those idle 30+ days it sends the delegating session
+any close its poller didn't (normally `close` finishes within seconds), and
+runs the weekly sweep. The sweep closes `done` delegates and never closes
+unfinished ones; for those idle 30+ days it sends the delegating session
 a `[delegate] Weekly delegate sweep` message. On receiving it, ask the user,
 per delegate, whether to keep, park, or mark it done.
 
@@ -89,37 +90,79 @@ per delegate, whether to keep, park, or mark it done.
        `python3 ~/.claude/skills/delegate/delegate.py update --status <status> --notes "<short note>"`
        (no `--name` needed: it finds this session): `waiting` with the question
        when your reply ends on a question for Tomer; `in-progress` when he
-       answers; `blocked` with the reason when waiting on someone else; `done`
-       only when the whole task is finished. A request handled inside an
-       ongoing role (shopping lists, coaching) isn't done: stay `in-progress`.
+       answers; `blocked` with the reason when waiting on someone else.
+     - `done` sends a notification that asks Tomer whether to close you, so
+       set it only when ALL of these hold: the whole task is finished, it is
+       tested end to end, and you judge you're no longer needed (nothing
+       waits on you, no follow-up expected). Finishing one request, a
+       follow-up after being reopened, or one step of a bigger task is not
+       `done`: report to Tomer in your own reply and stay `in-progress` (or
+       `waiting` if you asked him something). An ongoing role (shopping
+       lists, coaching) is never `done`.
+     - When truly done: give Tomer your final report, then run `update --status
+       done` with `--notes` holding that report in one or two lines (outcome,
+       counts, anything pending or failed). That automatically sends it to the
+       delegating session. Don't close your own window or exit; the delegator
+       closes it once Tomer agrees.
      - Messages starting with `[delegate]` are automated; follow them.
-   - If the task may use Chrome: open your own tabs; record each in
-     `STATE.md` (tab ID, URL, purpose) and note any the user asked to keep;
+   - If the task may use Chrome (Playwright MCP, `mcp__playwright__*`; not
+     claude-in-chrome): open your own tabs; record each in
+     `STATE.md` (tab index, URL, purpose) and note any the user asked to keep;
      leave them open while the task is in progress; close them when told
      you're being closed or once done, except the kept ones; never close tabs
      you didn't open.
+   - If the task may need a login: the delegate logs in itself. It reads SMS
+     one-time codes with `~/.claude/skills/read-sms/read-sms.sh` (the
+     `read-sms` skill: run it unsandboxed; it falls back to a fresh kitty
+     when this session lacks Full Disk Access) and reads captchas from an
+     element screenshot of the captcha image. It asks Tomer only for facts it
+     can't find (e.g. his ID number, used once and never stored). It never
+     asks him to log in or to copy a code himself.
    - End with a line containing exactly: `notify me when the task is done`
 
 3. **Launch**: write the prompt to a scratchpad file, then
-   `delegate.py start --name <name> --prompt-file <file> [--cwd <dir>]`.
+   `delegate.py start --name <name> --prompt-file <file> [--cwd <dir>] [--wait] [--no-skip]`.
    `--cwd` defaults to `~/personal`; use a repo when the task belongs to one.
    The directory must be one Claude already trusts, or the session sits on a
    trust dialog. The parent is this session, taken from the environment.
+   Pass `--wait` when the user wants it to wait for further instructions
+   before acting: it appends a line telling the delegate to reply that it's
+   ready and start only on his next message, and logs it as `waiting`.
+   Delegates run with `--dangerously-skip-permissions` by default, also when
+   reopened or resumed by keepalive; `--no-skip` keeps the permission checks
+   (saved per delegate in the log's `skip_perms` column).
 
 4. **Report** briefly: name, window, open command, and the prompt unless it's
    the user's wording unchanged. If `/pb` follows, copy the open command.
+
+## When a delegate finishes
+
+A delegate that marks itself `done` triggers a `[delegate] Delegate <name>
+finished. Its report: "..."` message to the session that delegated it (or its
+nearest running ancestor; with none running it's appended to
+`~/personal/delegates/sweep-report.md`). On receiving it:
+1. Relay the report to the user in a few lines.
+2. Ask with AskUserQuestion whether to close the delegate's window now or keep
+   it open for follow-up questions. Never close it without a yes; he may still
+   have questions for it.
+3. On yes: `delegate.py close <name>`. On keep: leave it; the weekly sweep closes
+   it 48 h after his last message to it.
 
 ## Other commands
 
 - `list [--all]`, `tree [--all]`: open delegates with status, idle time (since
   the user's last message), context size and notes. `--all` adds closed ones.
 - `update --name <name> --status <status> [--notes ...]`: on the user's word,
-  or when a delegate reports in.
+  or when a delegate reports in. With `--name` it never sends a done report;
+  only a delegate marking itself done does.
 - `open <name>`: prints the command that opens its window.
 - `close <name> [--park] [--notes ...]`: asks the delegate to close its tabs
-  and update `STATE.md`, then types `/exit` (on a later keepalive run if it's
-  busy). Default status `done`; `--park` for unfinished. Only when the user
-  asks, or for a delegate marked done. Never kill a window.
+  and update `STATE.md` (queued until its pane is idle if it's busy), then a
+  detached `delegate.py finish-close <id>` polls every 2-3 s and types `/exit`
+  within seconds of its "ready to close" reply (or after 30 min without one).
+  The keepalive run stays the fallback; a lock on the closing store keeps the
+  two from both acting. Default status `done`; `--park` for unfinished. Only
+  when the user asks, or for a delegate marked done. Never kill a window.
 - `reopen <name> [--fresh] [--message ...]`: back to `in-progress` in its old
   window group, resuming the same session, then hands it the message if given
   (if it's running, it just gets the message). `--fresh` starts a new session

@@ -3,3 +3,5 @@ claude/.claude/skills/synced/
 __pycache__/
 # Claude Code moves deleted skills here
 claude/.claude/skills/.trash/
+# local backups
+*.bak-*
