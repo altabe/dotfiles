@@ -163,7 +163,8 @@ nearest running ancestor; with none running it's appended to
   The keepalive run stays the fallback; a lock on the closing store keeps the
   two from both acting. Default status `done`; `--park` for unfinished. Only
   when the user asks, or for a delegate marked done. Never kill a window.
-- `reopen <name> [--fresh] [--message ...]`: back to `in-progress` in its old
+- `reopen <name> [--fresh] [--message ...]`: marks it a follow-up (`.followup` in
+  its folder: its later `done` sends no close question; the sweep closes it), back to `in-progress` in its old
   window group, resuming the same session, then hands it the message if given
   (if it's running, it just gets the message). `--fresh` starts a new session
   from `STATE.md` instead; use it when the old context is large (150k+ tokens).

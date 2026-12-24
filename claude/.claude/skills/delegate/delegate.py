@@ -457,6 +457,15 @@ DONE_REPORT = (f"{PREFIX} Delegate {{name}} finished. Its report: \"{{notes}}\".
                "questions. Don't close it without his yes.")
 
 
+def followup_marker(name):
+    """Exists once a delegate was reopened or handed a follow-up request (see reopen)."""
+    return f"{STATE_ROOT}/{name}/.followup"
+
+
+FOLLOWUP_NOTE = (" (Follow-up request: answer it here and stay in-progress, or waiting if you ask "
+                 "Tomer something. Don't set status done for it.)")
+
+
 def report_done(r):
     """Tell the delegating session (or its nearest running ancestor) that r finished."""
     rows = read_rows()
@@ -480,7 +489,13 @@ def update(a):
     r = set_status(key, a.status, a.notes)
     print(f"{r['session']} ({r['id']}): {r['status']}")
     if a.status == "done" and before and before["status"] != "done" and not a.name:
-        print(report_done(r))       # self-reported finish: tell the delegator
+        if os.path.exists(followup_marker(r["session"])):
+            # Reopened for a follow-up request: Tomer already got the answer in this
+            # session, so don't make the delegator ask him about closing it again.
+            # The weekly sweep closes it 48 h after his last message.
+            print("follow-up finished: no report sent to the delegator (reopened delegate)")
+        else:
+            print(report_done(r))   # self-reported finish of the original task: tell the delegator
 
 
 def rows_view(show_all):
@@ -553,7 +568,7 @@ def reopen(a):
             r["notes"] = f"fresh session; previous id {old}. " + r["notes"]
             fresh_prompt = (f"Continue the task in ~/personal/delegates/{r['session']}/: read STATE.md "
                             "there first and continue from it. Keep STATE.md current as before."
-                            + (f"\n\nNew request from Tomer: {msg}" if msg else "")
+                            + (f"\n\nNew request from Tomer: {msg}" + FOLLOWUP_NOTE if msg else "")
                             + "\nnotify me when the task is done")
             r["status"] = "in-progress"
             launch(r["session"], r["id"], r["cwd"], group_of(r), ["--session-id", r["id"], fresh_prompt], skips(r))
@@ -563,10 +578,13 @@ def reopen(a):
             r["status"] = "in-progress"
             launch(r["session"], r["id"], r["cwd"], group_of(r), ["--resume", r["id"]], skips(r))
             write_rows(rows)
+    os.makedirs(os.path.dirname(followup_marker(r["session"])), exist_ok=True)
+    with open(followup_marker(r["session"]), "w") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M"))
     print(f"{r['session']}: in-progress\nopen: {open_command(r)}")
     if msg and not fresh_prompt:
         # A resumed session takes a few seconds to show its prompt; wait for it, else queue.
-        text = f"New request from Tomer: {msg}"
+        text = f"New request from Tomer: {msg}" + FOLLOWUP_NOTE
         for _ in range(30):
             info = live_sessions().get(r["id"])
             if info and session_ready(info):
