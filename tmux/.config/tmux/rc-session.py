@@ -140,6 +140,9 @@ def lost(pid):
         for c in out:
             line = subprocess.run(["ps", "-o", "command=", "-p", c], capture_output=True, text=True).stdout.strip()
             prog = os.path.basename(line.split()[0]) if line else ""
+            # Claude Code's own git fsmonitor daemon also runs under sh; it isn't a user shell.
+            if "fsmonitor--daemon" in line:
+                continue
             if prog.lstrip("-") in ("zsh", "bash", "sh") and "mcp" not in line.lower():
                 blockers.append(f"background shell running (pid {c})")
                 break
